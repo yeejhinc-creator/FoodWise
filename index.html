@@ -691,6 +691,7 @@
         <h1 class="page-title">Welcome back to your kitchen</h1>
       </div>
       <p class="page-sub">Track freshness, cut waste, and let AI plan your meals.</p>
+      <div id="homeAuth" class="card" style="font-size:13px; line-height:1.5;">Sign-in needs an internet connection. Your kitchen stays on this device until then.</div>
       <div id="priorityBox"></div>
 
       <div class="stats-grid">
@@ -761,14 +762,14 @@
           </div>
           <canvas id="liveCameraCanvas" style="display:none;"></canvas>
         </div>
-        <input id="foodGalleryInput" type="file" accept="image/*" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;" onchange="handleImageUpload(event)" />
-        <input id="foodCameraInput" type="file" accept="image/*" capture="environment" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;" onchange="handleImageUpload(event)" />
+        <input id="foodGalleryInput" type="file" accept="image/*" style="display:none;" onchange="handleImageUpload(event)" />
+        <input id="foodCameraInput" type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleImageUpload(event)" />
 
         <div class="row" style="margin-bottom: 10px;">
-          <label for="foodCameraInput" id="takePhotoBtn" class="btn btn-soft flex-1" role="button" tabindex="0" style="user-select:none;-webkit-user-select:none;">
-            📸 Take Photo
-          </label>
-          <button type="button" id="galleryBtn" class="btn btn-gray flex-1" onclick="openGallery()">
+          <button type="button" id="startLiveCameraBtn" class="btn btn-soft flex-1" onclick="openDirectCamera()">
+            📸 Take Live Photo
+          </button>
+          <button type="button" class="btn btn-gray flex-1" onclick="document.getElementById('foodGalleryInput').click()">
             🖼️ Choose from Gallery
           </button>
         </div>
@@ -1221,6 +1222,15 @@
       if (window.fwSync) window.fwSync();
     }
 
+    window.fwGetData = () => ({ inventory, logs });
+    window.fwSetData = d => {
+      inventory = Array.isArray(d.inventory) ? d.inventory : [];
+      logs = Array.isArray(d.logs) ? d.logs : [];
+      localStorage.setItem("fw_v10_inv", JSON.stringify(inventory));
+      localStorage.setItem("fw_v10_logs", JSON.stringify(logs));
+      renderInventory();
+      renderLogs();
+    };
     window.fwGetPosts = () => posts;
     window.fwSetPosts = arr => { posts = arr; renderCommunity(); };
 
@@ -1344,18 +1354,14 @@
 
     let liveCameraStream = null;
 
-    // Opens the phone camera app directly (native capture input)
     function openDirectCamera() {
-      const cam = document.getElementById("foodCameraInput");
-      cam.value = "";
-      cam.click();
-    }
-
-    // Opens the gallery / file picker only
-    function openGallery() {
-      const el = document.getElementById("foodGalleryInput");
-      el.value = "";
-      el.click();
+      // Opens the phone's native camera app directly (no in-page viewfinder).
+      // The click must stay synchronous inside the user gesture, otherwise the
+      // browser drops the gesture and shows a generic file picker / gallery instead.
+      const camInput = document.getElementById("foodCameraInput");
+      if (!camInput) return;
+      camInput.value = "";
+      camInput.click();
     }
 
     let liveFacing = "environment";
@@ -1413,7 +1419,7 @@
 
     function handleImageUpload(e) {
       const file = e.target.files && e.target.files[0];
-      if (!file) { try { e.target.value = ""; } catch (err) {} return; }
+      if (!file) return;
       stopLiveCamera();
       const reader = new FileReader();
       reader.onload = function(evt) {
@@ -1424,7 +1430,6 @@
         showToast("Photo ready! Tap 'Recognize Food with AI'.");
       };
       reader.readAsDataURL(file);
-      try { e.target.value = ""; } catch (err) {}
     }
 
     const GEMINI_MODELS = [
@@ -2401,7 +2406,7 @@
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getAuth, onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signInAnonymously, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getAuth, onAuthStateChanged, signInWithPopup, linkWithPopup, signInWithRedirect, GoogleAuthProvider, signInAnonymously, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, collection, doc, setDoc, updateDoc, onSnapshot, query, orderBy, limit, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const app = initializeApp({
@@ -2413,31 +2418,98 @@ const app = initializeApp({
   appId: "1:521422623690:web:891540ddffc687b5117533"
 });
 const auth = getAuth(app), db = getFirestore(app);
-let user = null, unsub = null, remote = new Map();
+let user = null, unsubPosts = null, unsubData = null, remote = new Map();
+let dataReady = false, lastJson = "", pushT = null, syncMsg = "";
 const nameOf = u => u.displayName || ("Guest " + u.uid.slice(0, 4));
+const union = (a, b) => { const seen = new Set((a || []).map(x => x.id)); return [...(a || []), ...(b || []).filter(x => !seen.has(x.id))]; };
+const clock = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function setSync(m) { syncMsg = m; const e = document.getElementById("syncStatus"); if (e) e.textContent = m; }
 
 function renderBar() {
-  const b = document.getElementById("authBar");
+  const b = document.getElementById("authBar"), h = document.getElementById("homeAuth");
   if (!user) {
-    b.innerHTML = `<b>🌍 Share with everyone</b><div style="color:var(--muted);margin:2px 0 8px">Sign in to see and post surplus food with other FoodWise FreshGuard users. Without signing in, posts stay on this phone only.</div><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn btn-primary btn-sm" onclick="fwSignIn()">Sign in with Google</button><button type="button" class="btn btn-soft btn-sm" onclick="fwGuest()">Continue as guest</button></div>`;
+    if (b) b.innerHTML = `<b>🌍 Share with everyone</b><div style="color:var(--muted);margin:2px 0 8px">Sign in to see and post surplus food with other FoodWise FreshGuard users. Without signing in, posts stay on this phone only.</div><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn btn-primary btn-sm" onclick="fwSignIn()">Sign in with Google</button><button type="button" class="btn btn-soft btn-sm" onclick="fwGuest()">Continue as guest</button></div>`;
+    if (h) h.innerHTML = `<b>☁️ Sync your kitchen</b><div style="color:var(--muted);margin:2px 0 8px">Sign in with Google to open your own kitchen on any phone or device. Without signing in, your kitchen stays on this device only.</div><button type="button" class="btn btn-primary btn-sm" onclick="fwSignIn()">Sign in with Google</button>`;
   } else {
-    b.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>🟢 Live community · signed in as <b>${esc(nameOf(user))}</b></span><button type="button" class="btn btn-gray btn-sm" onclick="fwSignOut()">Sign out</button></div>`;
+    if (b) b.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>🟢 Live community · signed in as <b>${esc(nameOf(user))}</b></span><button type="button" class="btn btn-gray btn-sm" onclick="fwSignOut()">Sign out</button></div>`;
+    if (h) h.innerHTML = user.isAnonymous
+      ? `<b>👤 Guest mode</b><div style="color:var(--muted);margin:2px 0 8px">Your kitchen is saved to this guest account. Sign in with Google to open it on other devices too. Your items will come with you.</div><div id="syncStatus" style="font-size:12px;color:var(--muted);margin-bottom:8px">${esc(syncMsg)}</div><button type="button" class="btn btn-primary btn-sm" onclick="fwSignIn()">Sign in with Google</button>`
+      : `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><b>☁️ Kitchen synced</b> · <b>${esc(nameOf(user))}</b><div id="syncStatus" style="font-size:12px;color:var(--muted)">${esc(syncMsg)}</div></div><button type="button" class="btn btn-gray btn-sm" onclick="fwSignOut()">Sign out</button></div>`;
   }
 }
 function fail(e) {
   const hint = e.code === "auth/unauthorized-domain" ? " Add this website in Firebase: Authentication, Settings, Authorized domains." : e.code === "auth/operation-not-allowed" ? " Turn this sign-in method on in Firebase Authentication." : "";
   showToast("Sign-in failed (" + (e.code || e.message) + ")." + hint);
 }
-window.fwSignIn = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(fail);
+window.fwSignIn = async () => {
+  const prov = new GoogleAuthProvider();
+  try {
+    if (auth.currentUser && auth.currentUser.isAnonymous) {
+      try { await linkWithPopup(auth.currentUser, prov); await auth.currentUser.reload(); user = auth.currentUser; renderBar(); showToast("Signed in. Your kitchen is now tied to your Google account."); return; }
+      catch (e) { if (e.code !== "auth/credential-already-in-use") throw e; }
+    }
+    await signInWithPopup(auth, prov);
+  } catch (e) {
+    if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") signInWithRedirect(auth, prov).catch(fail);
+    else if (e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") fail(e);
+  }
+};
 window.fwGuest = () => signInAnonymously(auth).catch(fail);
-window.fwSignOut = () => signOut(auth);
+window.fwSignOut = async () => {
+  if (user && !user.isAnonymous) {
+    if (!confirm("Sign out? Your kitchen stays saved in your account and will be removed from this device.")) return;
+    await signOut(auth);
+    window.fwSetData({ inventory: [], logs: [] });
+  } else { await signOut(auth); }
+};
+
+// ---- Your own kitchen, synced to your account (users/{uid}) ----
+const localJson = () => { const d = window.fwGetData(); return JSON.stringify({ inventory: d.inventory, logs: d.logs }); };
+function pushData() {
+  if (!user || !dataReady) return;
+  const json = localJson();
+  if (json === lastJson) { setSync("☁️ Saved to cloud · " + clock()); return; }
+  lastJson = json;
+  setDoc(doc(db, "users", user.uid), { data: json, updatedAt: Date.now(), name: nameOf(user) })
+    .then(() => setSync("☁️ Saved to cloud · " + clock()))
+    .catch(e => { lastJson = ""; setSync("Cloud save failed"); showToast("Cloud save failed (" + (e.code || e.message) + "). " + (e.code === "permission-denied" ? "Publish the new Firestore rules first." : "")); });
+}
+function startDataSync(u) {
+  let first = true;
+  unsubData = onSnapshot(doc(db, "users", u.uid), snap => {
+    if (snap.metadata.fromCache && !snap.exists()) return;
+    const local = window.fwGetData();
+    if (first) {
+      first = false;
+      if (!snap.exists()) { dataReady = true; pushData(); return; }
+      const r = JSON.parse(snap.data().data || "{}");
+      const merged = { inventory: union(r.inventory, local.inventory), logs: union(r.logs, local.logs) };
+      dataReady = true;
+      window.fwSetData(merged);
+      lastJson = snap.data().data;
+      pushData();
+      setSync("☁️ Synced · " + clock());
+      return;
+    }
+    if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+    const json = snap.data().data;
+    if (json === lastJson) return;
+    lastJson = json;
+    window.fwSetData(JSON.parse(json));
+    setSync("☁️ Updated from another device · " + clock());
+  }, e => { setSync("Cloud sync unavailable"); showToast("Cloud sync error (" + (e.code || e.message) + "). " + (e.code === "permission-denied" ? "Publish the new Firestore rules first." : "")); });
+}
 
 onAuthStateChanged(auth, u => {
-  user = u; remote = new Map();
-  if (unsub) { unsub(); unsub = null; }
+  user = u; remote = new Map(); dataReady = false; lastJson = ""; syncMsg = "";
+  if (unsubPosts) { unsubPosts(); unsubPosts = null; }
+  if (unsubData) { unsubData(); unsubData = null; }
   renderBar();
   if (!u) return;
-  unsub = onSnapshot(query(collection(db, "posts"), orderBy("id", "desc"), limit(100)), snap => {
+  setSync("Syncing…");
+  startDataSync(u);
+  unsubPosts = onSnapshot(query(collection(db, "posts"), orderBy("id", "desc"), limit(100)), snap => {
     remote = new Map(); const arr = [];
     snap.forEach(d => {
       const x = d.data(); remote.set(d.id, x);
@@ -2448,9 +2520,10 @@ onAuthStateChanged(auth, u => {
   }, e => showToast("Community sync error: " + (e.code || e.message)));
 });
 
-// Push local changes (new posts, requests, contact edits) to the shared database
+// Called after every local save: pushes your kitchen and any community changes
 window.fwSync = () => {
   if (!user) return;
+  if (dataReady) { clearTimeout(pushT); pushT = setTimeout(pushData, 700); setSync("Saving…"); }
   for (const p of window.fwGetPosts()) {
     const id = String(p.id), r = remote.get(id);
     const { isOwner, ...data } = JSON.parse(JSON.stringify(p));
